@@ -422,6 +422,8 @@ function MediaGallery({ camera, canAdmin, refreshKey }) {
   const [error, setError] = useState('');
   const [preview, setPreview] = useState(null);
   const [reload, setReload] = useState(0);
+  const [aiEnabled, setAiEnabled] = useState(false);
+  const [analyzing, setAnalyzing] = useState({});
 
   useEffect(() => {
     let alive = true;
@@ -434,6 +436,7 @@ function MediaGallery({ camera, canAdmin, refreshKey }) {
       const rows = res.data || [];
       setItems(rows);
       setTotal(res.meta?.total ?? rows.length);
+      setAiEnabled(Boolean(res.meta?.aiEnabled));
       for (const m of rows) {
         try {
           const blob = await cameraApi.getMediaFile(m.eventId);
@@ -458,9 +461,45 @@ function MediaGallery({ camera, canAdmin, refreshKey }) {
     }
   };
 
+  const canAnalyze = (m) => aiEnabled && m.mediaType === 'image' && !m.analysis;
+  const pending = items.filter(canAnalyze);
+
+  const analyze = async (m) => {
+    setAnalyzing((a) => ({ ...a, [m.eventId]: true }));
+    try {
+      const res = await cameraApi.analyzeMedia(m.eventId);
+      const analysis = res.data ? { id: res.data.id, diseaseName: res.data.diseaseName, confidence: res.data.confidence } : null;
+      setItems((list) => list.map((x) => (x.eventId === m.eventId ? { ...x, analysis } : x)));
+      setPreview((p) => (p && p.eventId === m.eventId ? { ...p, analysis } : p));
+      return true;
+    } catch (e) {
+      setError(e.message || 'Không phân tích được ảnh');
+      return false;
+    } finally {
+      setAnalyzing((a) => ({ ...a, [m.eventId]: false }));
+    }
+  };
+
+  const analyzeAll = async () => {
+    setError('');
+    for (const m of pending) {
+      if (!(await analyze(m))) break;
+    }
+  };
+
+  const percent = (c) => `${Math.round(Number(c) * 100)}%`;
+
   return (
     <section className="camera-gallery-section">
-      <div className="camera-section-title"><h3>Media lưu trên server</h3><span className="muted-text">{total} file</span></div>
+      <div className="camera-section-title">
+        <h3>Media lưu trên server</h3>
+        <span className="muted-text">{total} file</span>
+        {pending.length > 0 && (
+          <button type="button" className="secondary-button" onClick={analyzeAll} disabled={Object.values(analyzing).some(Boolean)}>
+            <BrainCircuit size={14} />Phân tích AI {pending.length} ảnh
+          </button>
+        )}
+      </div>
       {error && <div className="notice notice--error">{error}</div>}
       {!error && items.length === 0 && <p className="muted-text">Chưa có ảnh lưu local. Ở chế độ AI + Cloudinary, ảnh nằm trong mục AI Chẩn Đoán.</p>}
       <div className="camera-gallery">
@@ -469,6 +508,8 @@ function MediaGallery({ camera, canAdmin, refreshKey }) {
             {urls[m.eventId]
               ? (m.mediaType === 'video' ? <video src={urls[m.eventId]} muted /> : <img src={urls[m.eventId]} alt={m.eventId} />)
               : <span className="image-placeholder"><Image size={18} /></span>}
+            {m.analysis && <span className="camera-thumb-tag" title={m.analysis.diseaseName}>{m.analysis.diseaseName}</span>}
+            {analyzing[m.eventId] && <span className="camera-thumb-tag">Đang phân tích…</span>}
             <time>{timestamp(m.capturedAt || m.receivedAt)}</time>
           </button>
         ))}
@@ -483,7 +524,19 @@ function MediaGallery({ camera, canAdmin, refreshKey }) {
             {urls[preview.eventId] && (preview.mediaType === 'video'
               ? <video src={urls[preview.eventId]} controls className="camera-preview-media" />
               : <img src={urls[preview.eventId]} alt={preview.eventId} className="camera-preview-media" />)}
-            {canAdmin && <div className="modal-actions"><button type="button" className="secondary-button" onClick={() => remove(preview)}><Trash2 size={14} />Xoá</button></div>}
+            {preview.analysis && (
+              <p className="camera-analysis-result">
+                Kết quả AI: <strong>{preview.analysis.diseaseName}</strong> ({percent(preview.analysis.confidence)}) · <Link to="/ai">Xem ở AI Chẩn Đoán</Link>
+              </p>
+            )}
+            <div className="modal-actions">
+              {canAnalyze(preview) && (
+                <button type="button" className="primary-button" onClick={() => analyze(preview)} disabled={analyzing[preview.eventId]}>
+                  <BrainCircuit size={14} />{analyzing[preview.eventId] ? 'Đang phân tích…' : 'Phân tích AI'}
+                </button>
+              )}
+              {canAdmin && <button type="button" className="secondary-button" onClick={() => remove(preview)}><Trash2 size={14} />Xoá</button>}
+            </div>
           </div>
         </div>
       )}
@@ -577,7 +630,10 @@ export default function Cameras() {
       {notice && <div className="notice notice--success">{notice}<button onClick={() => setNotice('')}>×</button></div>}
       {storage && (
         <div className="notice notice--info">
-          Chế độ lưu ảnh: {storage === 'ai-cloudinary' ? 'AI + Cloudinary (kết quả xem ở AI Chẩn Đoán)' : 'Lưu trên đĩa server (chưa cấu hình AI/Cloudinary)'}
+          Chế độ lưu ảnh: {{
+            'ai-cloudinary': 'Ảnh lưu vào kho Camera + tự phân tích AI (ảnh AI lưu Cloudinary, kết quả cũng xem ở AI Chẩn Đoán)',
+            'ai-local': 'Ảnh lưu vào kho Camera + tự phân tích AI (kết quả cũng xem ở AI Chẩn Đoán)',
+          }[storage] || 'Lưu trên đĩa server (chưa cấu hình AI)'}
         </div>
       )}
 

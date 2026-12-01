@@ -174,7 +174,13 @@ void provPrint() {
   tls = gProv.mqttTls;
   stateUnlock();
 
-  Serial.printf("[PROV] MAC (STA)    : %s   <- khai bao MAC nay khi tao Node tren web\n", WiFi.macAddress().c_str());
+  char mac[18];
+  reportedMac(mac, sizeof(mac));
+  if (fakeMacActive())
+    Serial.printf("[PROV] MAC gui claim: %s (GIA - \"mac reset\" de ve MAC that %s)   <- khai bao MAC nay khi tao Node tren web\n",
+                  mac, WiFi.macAddress().c_str());
+  else
+    Serial.printf("[PROV] MAC (STA)    : %s   <- khai bao MAC nay khi tao Node tren web\n", mac);
   Serial.printf("[PROV] Backend URL  : %s\n", api[0] ? api : "(chua dat - go: api http://<ip-backend>:3000)");
   if (tok[0]) {
     const char* st = sHalted ? "DUNG - sua loi roi \"claim retry\"" : sWaiting ? "cho thu lai" : "san sang";
@@ -328,13 +334,15 @@ static bool claimOnce(const char* api, const char* token) {
   bool https = !strncasecmp(url, "https://", 8);
   if (https && !provConfigureTls(sHttps)) { halt(); return false; }
 
+  char mac[18];
+  reportedMac(mac, sizeof(mac));   // MAC giả (lệnh "mac ...") nếu có, ngược lại MAC WiFi thật
   JsonDocument req;
-  req["macAddress"] = WiFi.macAddress();
+  req["macAddress"] = mac;
   req["claimToken"] = token;
   char body[160];
   size_t bodyLen = serializeJson(req, body, sizeof(body));
 
-  Serial.printf("[PROV] Claim -> %s (MAC %s)\n", url, WiFi.macAddress().c_str());
+  Serial.printf("[PROV] Claim -> %s (MAC %s%s)\n", url, mac, fakeMacActive() ? " - GIA" : "");
   HTTPClient http;
   if (!(https ? http.begin(sHttps, url) : http.begin(sHttp, url))) {
     setErr("Khong mo duoc URL %s", url);
@@ -406,8 +414,7 @@ static bool claimOnce(const char* api, const char* token) {
              !strcmp(code, "NODE_REVOKED")) {
     dropToken();
   } else if (!strcmp(code, "CLAIM_INVALID")) {
-    Serial.printf("[PROV] Kiem tra: token copy du 43 ky tu, va Node tren web khai bao dung MAC %s\n",
-                  WiFi.macAddress().c_str());
+    Serial.printf("[PROV] Kiem tra: token copy du 43 ky tu, va Node tren web khai bao dung MAC %s\n", mac);
     halt();
   } else if (!strcmp(code, "INSECURE_TRANSPORT")) {
     Serial.println(F("[PROV] Backend bat CLAIM_REQUIRE_TLS: doi URL sang https:// va dan CA vao tls_ca.h."));

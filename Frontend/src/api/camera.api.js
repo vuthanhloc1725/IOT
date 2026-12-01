@@ -8,6 +8,8 @@ export const issueToken = (cameraId, body = {}) => post(`/camera/tokens/${encode
 export const revokeToken = (cameraId) => del(`/camera/tokens/${encodeURIComponent(cameraId)}`);
 export const listMedia = (params) => get('/camera/media', params);
 export const getMediaFile = (eventId) => getBlob(`/camera/media/${encodeURIComponent(eventId)}/file`);
+// Gửi ảnh Camera đã lưu sang AI chẩn đoán; kết quả xuất hiện ở trang AI Chẩn Đoán.
+export const analyzeMedia = (eventId) => post(`/camera/media/${encodeURIComponent(eventId)}/analyze`);
 export const deleteMedia = (eventId) => del(`/camera/media/${encodeURIComponent(eventId)}`);
 
 // Chu kỳ chụp (0 = tắt, chỉ chụp theo yêu cầu) — agent áp dụng trong ≤ 25 giây.

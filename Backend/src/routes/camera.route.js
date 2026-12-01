@@ -66,6 +66,12 @@ router.get('/:cameraId/commands/:requestId', authenticate, ctrl.commandStatus);
 // ---- Xem / quản lý media lưu đĩa (JWT người dùng) ----
 router.get('/media', authenticate, ctrl.list);
 router.get('/media/:eventId/file', authenticate, ctrl.getFile);
+router.post(
+    '/media/:eventId/analyze',
+    authenticate,
+    rateLimit({ windowMs: 60_000, limit: 30, message: { error: { status: 429, message: 'Phân tích quá nhanh, thử lại sau' } } }),
+    ctrl.analyzeMedia,
+);
 router.delete('/media/:eventId', authenticate, requireRole('admin'), ctrl.deleteMedia);
 
 module.exports = router;

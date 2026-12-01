@@ -70,7 +70,12 @@ void setup() {
   Serial.printf("[BOOT] device_id=%s lifecycle=%s mode=%s boot#%lu reset=%s\n",
                 gConfig.deviceId, lifecycleName(gConfig.lifecycle),
                 gConfig.mode == MODE_AUTO ? "auto" : "manual", (unsigned long)gBootCount, resetReasonName());
-  Serial.printf("[BOOT] FW %s | MAC (khai bao khi tao Node tren web): %s\n", FW_VERSION, WiFi.macAddress().c_str());
+  {
+    char mac[18];
+    reportedMac(mac, sizeof(mac));
+    Serial.printf("[BOOT] FW %s | MAC (khai bao khi tao Node tren web): %s%s\n", FW_VERSION, mac,
+                  fakeMacActive() ? "  (MAC GIA - go 'mac' de xem)" : "");
+  }
   devPrint();
 #if REQUIRE_ACTIVATION
   if (gConfig.lifecycle != LC_ACTIVE)
@@ -149,6 +154,7 @@ static void serialConsole() {
                        "      set <truong> <gia tri>  (vd: set soil_low 40)\n"
                        "      dev | map soil|temp|hum|pump|fan <deviceCode> | map clear [o]\n"
                        "      prov | claim <token> | claim retry | prov clear | api <http://ip:port> | portal\n"
+                       "      mac | mac random | mac <AA:BB:CC:DD:EE:FF> | mac reset  (MAC gia gui khi claim -> Node moi)\n"
                        "      wifi reset | reboot | factory"));
     } else if (!strcmp(a, "status")) {
       RuntimeState s; DeviceConfig cf;
@@ -191,6 +197,28 @@ static void serialConsole() {
       if (!strcmp(tok, "retry")) { provRetryNow(); Serial.println(F("[PROV] Claim lai ngay")); }
       else if (!tok[0]) Serial.println(F("Cu phap: claim <token> | claim retry (token cap tren web, han 30 phut)"));
       else provSetToken(tok);   // tự in kết quả
+    } else if (!strcmp(a, "mac")) {
+      // MAC giả gửi lên Backend khi claim: cùng 1 board đăng ký được thành Node mới (MAC thật đã gắn Node cũ)
+      bool changed = false;
+      if (!b[0]) {
+        // chỉ xem
+      } else if (!strcmp(b, "random")) {
+        fakeMacRandom(); changed = true;
+      } else if (!strcmp(b, "reset") || !strcmp(b, "real")) {
+        fakeMacClear(); changed = true;
+      } else if (fakeMacSet(b)) {
+        changed = true;
+      } else {
+        Serial.println(F("MAC khong hop le. Cu phap: mac random | mac AA:BB:CC:DD:EE:FF (unicast: byte dau chan, vd 02) | mac reset"));
+      }
+      char mac[18];
+      reportedMac(mac, sizeof(mac));
+      Serial.printf("[MAC] That: %s | Gui claim: %s%s\n", WiFi.macAddress().c_str(), mac,
+                    fakeMacActive() ? " (GIA)" : " (that)");
+      if (changed) {
+        Serial.println(F("[MAC] Da luu. Tren web: tao Node moi voi MAC tren -> \"Cap claim token\" -> go: claim <token>"));
+        provRetryNow();   // đang có token bị dừng (vd CLAIM_INVALID do sai MAC) -> claim lại bằng MAC mới
+      }
     } else if (!strcmp(a, "api")) {
       char url[sizeof(gProv.apiUrl)] = "";
       sscanf(line, "%*s %95s", url);

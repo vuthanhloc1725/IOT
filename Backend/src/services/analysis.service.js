@@ -4,12 +4,36 @@ const ApiError = require('../utils/apiError');
 const socket = require('./socket.service');
 const audit = require('./audit.service');
 const aiPrediction = require('./ai-prediction.service');
+const imageStorage = require('./analysis-image.storage');
+const env = require('../config/env');
+
+const cloudinaryEnabled = () => Boolean(env.cloudinary.cloudName && env.cloudinary.apiKey && env.cloudinary.apiSecret);
+exports.cloudinaryEnabled = cloudinaryEnabled;
+
+// Lưu ảnh đã nhận diện: Cloudinary nếu đã cấu hình, ngược lại lưu đĩa (AI_IMAGE_STORAGE_DIR).
+async function storeImage({ buffer, mimeType, cameraId, eventId }) {
+  if (cloudinaryEnabled()) {
+    const cloudinary = require('./cloudinary.service');
+    const uploaded = await cloudinary.uploadImage({ buffer, mimeType, cameraId, eventId });
+    return {
+      fields: { imageUrl: uploaded.url, cloudinaryPublicId: uploaded.publicId, imagePath: null },
+      ref: uploaded.publicId,
+      cleanup: () => cloudinary.deleteImage(uploaded.publicId),
+    };
+  }
+  const filename = await imageStorage.save(buffer, mimeType);
+  return {
+    fields: { imageUrl: null, cloudinaryPublicId: null, imagePath: filename },
+    ref: filename,
+    cleanup: () => imageStorage.remove(filename),
+  };
+}
 
 exports.fullInclude = [
   { association: 'device', attributes: ['id', 'deviceCode', 'name', 'location'] },
 ];
 
-// Luồng Camera HTTP: nhận ảnh từ Camera -> gọi AI -> upload Cloudinary -> lưu URL + kết quả AI trong leafAnalyses.
+// Luồng Camera: ảnh từ Camera -> gọi AI -> lưu ảnh (Cloudinary hoặc đĩa) -> lưu kết quả AI trong leafAnalyses.
 exports.processCameraImage = async ({ camera, eventId, capturedAt: capturedAtInput, image }) => {
   if (!camera || camera.type !== 'CAMERA') throw ApiError.forbidden('Thiết bị gửi dữ liệu không phải CAMERA');
 
@@ -37,8 +61,7 @@ exports.processCameraImage = async ({ camera, eventId, capturedAt: capturedAtInp
   const diseaseName = labelVi.trim() || label.trim();
 
   const imageSha256 = crypto.createHash('sha256').update(image.buffer).digest('hex');
-  const cloudinary = require('./cloudinary.service');
-  const uploaded = await cloudinary.uploadImage({
+  const stored = await storeImage({
     buffer: image.buffer, mimeType: actualMime, cameraId: camera.deviceCode, eventId,
   });
 
@@ -61,16 +84,14 @@ exports.processCameraImage = async ({ camera, eventId, capturedAt: capturedAtInp
         model_version: typeof aiResult.model_version === 'string' ? aiResult.model_version.slice(0, 50) : null,
       },
       boundingBoxes: null,
-      imagePath: null,
-      imageUrl: uploaded.url,
-      cloudinaryPublicId: uploaded.publicId,
+      ...stored.fields,
       imageSha256,
       modelVersion: 'external-ai-api',
       inferenceMs: Number.isFinite(aiResult.inference_ms) ? Math.round(aiResult.inference_ms) : null,
     });
   } catch (error) {
-    await cloudinary.deleteImage(uploaded.publicId).catch((cleanupError) => {
-      console.error('[cloudinary] cleanup failed:', cleanupError.message);
+    await Promise.resolve().then(stored.cleanup).catch((cleanupError) => {
+      console.error('[analysis] image cleanup failed:', cleanupError.message);
     });
     if (error.name === 'SequelizeUniqueConstraintError') {
       const raced = await LeafAnalysis.findOne({ where: { eventId } });
@@ -90,7 +111,7 @@ exports.processCameraImage = async ({ camera, eventId, capturedAt: capturedAtInp
     entityId: analysis.id,
     detail: {
       cameraId: camera.deviceCode, eventId, imageSha256,
-      cloudinaryPublicId: uploaded.publicId, diseaseName,
+      imageRef: stored.ref, diseaseName,
       confidence, inferenceMs: aiResult.inference_ms,
     },
   });

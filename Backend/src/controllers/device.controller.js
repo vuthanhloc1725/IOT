@@ -16,8 +16,9 @@ const { recoveryBlockReason } = require('../services/device-lifecycle.policy');
 const { DEFAULT_SENSOR_THRESHOLD_RULES, normalizeRule: normalizeThresholdRule } = require('../services/sensor-threshold.policy');
 const { createWithSequentialCode } = require('../services/code-generator');
 const cameraLifecycle = require('../services/camera-lifecycle.service');
+const devicePurge = require('../services/device-purge.service');
 
-const nodeInclude = { model: Node, as: 'node', attributes: ['id', 'name', 'isOnline', 'lastHeartbeatAt', 'isRevoked'] };
+const nodeInclude = { model: Node, as: 'node', attributes: ['id', 'nodeCode', 'name', 'isOnline', 'lastHeartbeatAt', 'isRevoked', 'firmwareVersion'] };
 const OPS = ['lt', 'lte', 'gt', 'gte'];
 
 // Validate and normalize config. New configs use sourceDeviceCode; numeric sourceDeviceId is accepted
@@ -538,6 +539,64 @@ exports.sendCommand = async (req, res) => {
         detail: { turnOn, commandUuid: cmd.commandUuid, status: cmd.status },
     });
     res.status(['FAILED', 'TIMEOUT'].includes(cmd.status) ? 409 : 202).json({ data: cmd });
+};
+
+// POST /devices/:id/pump-unlock — Firmware tự KHÓA bơm (pump_locked, lưu NVS) sau nhiều lần bơm
+// không làm đất ẩm lên; khóa còn thì heartbeat luôn báo faults:["pump"] và Backend giữ FAULT.
+// Kỹ thuật viên kiểm tra bồn/ống/bơm xong thì gửi lệnh này. Firmware không ACK lệnh không có
+// commandUuid; xác nhận đến qua sự kiện pump_unlocked + heartbeat không còn lỗi pump.
+exports.unlockPump = async (req, res) => {
+    const device = await getDeviceForUser(req.user, req.params.id);
+    if (device.type !== 'PUMP') throw ApiError.badRequest('Chỉ bơm mới có khóa an toàn pump_locked');
+    if (device.lifecycle === 'DECOMMISSIONED') throw ApiError.conflict('Thiết bị đã ngừng sử dụng');
+    const node = device.nodeId ? await Node.findByPk(device.nodeId) : null;
+    if (!node || node.isRevoked || !node.isOnline || !node.mqttAccountEnabled) {
+        throw ApiError.conflict('Node của bơm phải đang online và chưa bị thu hồi để gửi lệnh mở khóa');
+    }
+    const mqtt = require('../services/mqtt.client');
+    try {
+        await mqtt.publish(mqtt.topics.command(node.nodeCode), { action: 'pump_unlock', deviceCode: device.deviceCode, type: device.type });
+    } catch (error) {
+        await audit.log(req, { action: 'device.pump_unlock', entityType: 'device', entityId: device.id, success: false, detail: { error: String(error.message || error).slice(0, 250) } });
+        throw ApiError.conflict(`Không gửi được lệnh mở khóa: ${error.message}`);
+    }
+    await audit.log(req, { action: 'device.pump_unlock', entityType: 'device', entityId: device.id, detail: { nodeCode: node.nodeCode } });
+    res.status(202).json({
+        data: device,
+        message: 'Đã gửi lệnh mở khóa bơm tới Node. Khi Node báo pump_unlocked, hãy chuyển vòng đời sang Hoạt động.',
+    });
+};
+
+// Xóa hẳn 1 thiết bị đã Ngừng sử dụng (Admin).
+exports.remove = async (req, res) => {
+    const device = await getDeviceForUser(req.user, req.params.id);
+    const result = await devicePurge.purge(device);
+    await audit.log(req, {
+        action: 'device.delete', entityType: 'device', entityId: device.id,
+        detail: { deviceCode: device.deviceCode, name: device.name, type: device.type, nodeId: device.nodeId },
+    });
+    socket.emitAdmin('device:deleted', { id: device.id, deviceCode: device.deviceCode });
+    res.json({ data: result, message: `Đã xóa thiết bị ${device.deviceCode}` });
+};
+
+// Xóa hẳn mọi thiết bị đã Ngừng sử dụng (Admin). ?type=CAMERA hoặc ?excludeType=CAMERA để giới hạn.
+exports.removeDecommissioned = async (req, res) => {
+    const where = { lifecycle: 'DECOMMISSIONED' };
+    if (req.query.type) where.type = String(req.query.type).toUpperCase();
+    else if (req.query.excludeType) where.type = { [Op.ne]: String(req.query.excludeType).toUpperCase() };
+    const devices = await Device.findAll({ where });
+    const deleted = [];
+    for (const device of devices) {
+        deleted.push(await devicePurge.purge(device));
+        socket.emitAdmin('device:deleted', { id: device.id, deviceCode: device.deviceCode });
+    }
+    if (deleted.length) {
+        await audit.log(req, {
+            action: 'device.delete_decommissioned', entityType: 'device',
+            detail: { count: deleted.length, deviceCodes: deleted.map((d) => d.deviceCode) },
+        });
+    }
+    res.json({ data: deleted, message: `Đã xóa ${deleted.length} thiết bị ngừng sử dụng` });
 };
 
 exports.listCommands = async (req, res) => {

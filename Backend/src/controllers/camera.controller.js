@@ -4,9 +4,11 @@
  * Camera là Device type CAMERA (deviceCode CAM-xxx), xác thực upload bằng Bearer token riêng (bảng cameraTokens).
  * POST /api/camera/media nhận multipart/form-data: field "metadata" (JSON) + field "file" (ảnh/video).
  *
- * Hai chế độ lưu:
- *   - AI + Cloudinary đã cấu hình  → gọi AI /predict, upload Cloudinary, lưu leafAnalyses (analysisService.processCameraImage).
- *   - Chưa cấu hình (fallback)      → lưu file trên đĩa (CAMERA_IMAGE_STORAGE_DIR) + bảng camera_media.
+ * Chế độ lưu:
+ *   - Đã cấu hình AI (AI_API_URL + AI_API_KEY) → ảnh được gọi AI /predict rồi lưu leafAnalyses
+ *     (analysisService.processCameraImage). Ảnh lưu trên Cloudinary nếu có cấu hình, ngược lại lưu đĩa.
+ *   - Chưa cấu hình AI, hoặc file là video   → lưu file trên đĩa (CAMERA_IMAGE_STORAGE_DIR) + bảng camera_media.
+ *     Ảnh trong camera_media có thể phân tích sau qua POST /api/camera/media/:eventId/analyze.
  * Response luôn có `status` = "stored" | "duplicate" và `sha256` để agent trên điện thoại xử lý idempotent.
  */
 const crypto = require('node:crypto');
@@ -37,10 +39,11 @@ function resolveServerUrl(req) {
     return `${parsed.protocol}//${parsed.host}${parsed.pathname.replace(/\/+$/, '').replace(/\/api$/, '')}`;
 }
 
-const aiPipelineEnabled = () => Boolean(
-    env.ai.apiUrl && env.ai.apiKey
-    && env.cloudinary.cloudName && env.cloudinary.apiKey && env.cloudinary.apiSecret,
-);
+const aiPipelineEnabled = () => Boolean(env.ai.apiUrl && env.ai.apiKey);
+const storageMode = () => {
+    if (!aiPipelineEnabled()) return 'local-disk';
+    return analysisService.cloudinaryEnabled() ? 'ai-cloudinary' : 'ai-local';
+};
 
 // ---- Admin: đăng ký Camera (Device type CAMERA, mã CAM-001, CAM-002…) ----
 
@@ -132,7 +135,7 @@ exports.listCameras = async (req, res) => {
     const stats = await cameraLastMedia(cameras);
     res.json({
         data: cameras.map((c) => cameraLifecycle.toView(c, c.cameraToken, stats.get(c.id))),
-        meta: { storage: aiPipelineEnabled() ? 'ai-cloudinary' : 'local-disk' },
+        meta: { storage: storageMode() },
     });
 };
 
@@ -377,49 +380,59 @@ exports.receiveMedia = async (req, res) => {
         throw ApiError.badRequest(`SHA-256 không khớp: gửi ${metadata.sha256}, tính được ${sha256}`);
     }
 
-    // eventId đã nằm ở kho còn lại (ví dụ vừa đổi chế độ lưu) → coi là duplicate, không lưu 2 nơi.
+    // eventId phải thuộc đúng Camera này và cùng nội dung ở cả hai kho.
     const [inAnalyses, inMedia] = await Promise.all([
         LeafAnalysis.findOne({ where: { eventId }, attributes: ['id', 'deviceId', 'imageSha256'] }),
         CameraMedia.findOne({ where: { eventId } }),
     ]);
-    const existing = inAnalyses || inMedia;
-    if (existing) {
-        const owner = inAnalyses ? Number(inAnalyses.deviceId) === Number(req.camera.id) : inMedia.cameraId === cameraCode;
-        const storedSha = (inAnalyses ? inAnalyses.imageSha256 : inMedia.sha256) || null;
-        if (!owner) throw ApiError.conflict('eventId đã được sử dụng bởi Camera khác');
-        if (storedSha && storedSha.toLowerCase() !== sha256) {
-            throw ApiError.conflict(`eventId ${eventId} đã tồn tại với sha256 khác`);
+    if ((inAnalyses && Number(inAnalyses.deviceId) !== Number(req.camera.id))
+        || (inMedia && inMedia.cameraId !== cameraCode)) {
+        throw ApiError.conflict('eventId đã được sử dụng bởi Camera khác');
+    }
+    const storedSha = inMedia?.sha256 || inAnalyses?.imageSha256 || null;
+    if (storedSha && storedSha.toLowerCase() !== sha256) {
+        throw ApiError.conflict(`eventId ${eventId} đã tồn tại với sha256 khác`);
+    }
+
+    // Luôn lưu vào kho Camera (camera_media + đĩa) để ảnh hiện trong thư viện Camera trên web.
+    const stored = await cameraService.receiveMedia(
+        { ...metadata, cameraId: cameraCode, eventId, sha256 },
+        buffer,
+        req.file.mimetype,
+        cameraCode,
+    );
+
+    // Có AI và là ảnh → phân tích luôn (cùng eventId nên không tạo bản ghi trùng).
+    // AI lỗi không làm hỏng upload: ảnh vẫn nằm trong kho, bấm "Phân tích AI" lại sau.
+    let analysis = null;
+    let aiResult = null;
+    let aiError = null;
+    if (aiPipelineEnabled() && AI_IMAGE_MIMES.has(req.file.mimetype) && !inAnalyses) {
+        try {
+            const result = await analysisService.processCameraImage({
+                camera: req.camera,
+                eventId,
+                capturedAt: metadata.capturedAt || metadata.timestamp,
+                image: { buffer, mimeType: req.file.mimetype, originalName: req.file.originalname },
+            });
+            analysis = result.analysis;
+            aiResult = result.aiResult;
+        } catch (err) {
+            aiError = err.message || 'AI phân tích thất bại';
+            console.warn(`[camera] AI phân tích ${eventId} thất bại: ${aiError}`);
         }
-        return res.status(200).json({ status: 'duplicate', eventId, sha256 });
     }
 
-    if (!aiPipelineEnabled()) {
-        const result = await cameraService.receiveMedia(
-            { ...metadata, cameraId: cameraCode, eventId, sha256 },
-            buffer,
-            req.file.mimetype,
-            cameraCode,
-        );
-        return res.status(result.status === 'stored' ? 201 : 200).json({ ...result, storage: 'local-disk' });
-    }
-
-    if (!AI_IMAGE_MIMES.has(req.file.mimetype)) {
-        throw ApiError.coded(415, 'UNSUPPORTED_MEDIA', 'Chế độ AI chỉ nhận ảnh JPEG, PNG hoặc WebP');
-    }
-    const result = await analysisService.processCameraImage({
-        camera: req.camera,
-        eventId,
-        capturedAt: metadata.capturedAt || metadata.timestamp,
-        image: { buffer, mimeType: req.file.mimetype, originalName: req.file.originalname },
-    });
-    res.status(result.duplicate ? 200 : 201).json({
-        status: result.duplicate ? 'duplicate' : 'stored',
+    const isNew = stored.status === 'stored' || Boolean(analysis);
+    res.status(isNew ? 201 : 200).json({
+        status: isNew ? 'stored' : 'duplicate',
         eventId,
         sha256,
-        storage: 'ai-cloudinary',
-        data: result.analysis,
-        aiResult: result.aiResult,
-        imageUrl: result.analysis?.imageUrl || null,
+        storage: storageMode(),
+        data: analysis,
+        aiResult,
+        aiError,
+        imageUrl: analysis?.imageUrl || null,
     });
 };
 
@@ -443,9 +456,54 @@ exports.list = async (req, res) => {
     const allowedCodes = await cameraLifecycle.accessibleCameraCodes(req.user);
     const cameraId = req.query.cameraId ? String(req.query.cameraId).trim() : undefined;
     const { count, rows } = await cameraService.listMedia({ cameraId, limit, offset, allowedCodes });
+    const analyses = rows.length
+        ? await LeafAnalysis.findAll({
+            where: { eventId: { [Op.in]: rows.map((r) => r.eventId) } },
+            attributes: ['id', 'eventId', 'diseaseName', 'modelLabel', 'confidence'],
+        })
+        : [];
+    const byEvent = new Map(analyses.map((a) => [a.eventId, a.toJSON()]));
     res.json({
-        data: rows.map((r) => ({ ...r.toJSON(), fileUrl: `/api/camera/media/${encodeURIComponent(r.eventId)}/file` })),
-        meta: { total: count, limit, offset },
+        data: rows.map((r) => ({
+            ...r.toJSON(),
+            fileUrl: `/api/camera/media/${encodeURIComponent(r.eventId)}/file`,
+            analysis: byEvent.get(r.eventId) || null,
+        })),
+        meta: { total: count, limit, offset, aiEnabled: aiPipelineEnabled() },
+    });
+};
+
+// Phân tích AI một ảnh Camera đã lưu đĩa (camera_media). Dùng lại eventId nên bấm lại không tạo bản ghi trùng.
+exports.analyzeMedia = async (req, res) => {
+    if (!aiPipelineEnabled()) throw new ApiError(503, 'Chưa cấu hình AI_API_URL và AI_API_KEY');
+    const eventId = String(req.params.eventId || '');
+    const allowedCodes = await cameraLifecycle.accessibleCameraCodes(req.user);
+    const record = await CameraMedia.findOne({ where: { eventId } });
+    if (!record || (allowedCodes !== null && !allowedCodes.includes(record.cameraId))) {
+        throw ApiError.notFound(`Media ${eventId} không tồn tại`);
+    }
+    if (record.mediaType !== 'image' || !AI_IMAGE_MIMES.has(record.mimeType)) {
+        throw ApiError.coded(415, 'UNSUPPORTED_MEDIA', 'AI chỉ phân tích ảnh JPEG, PNG hoặc WebP');
+    }
+    const camera = await Device.findOne({ where: { deviceCode: record.cameraId, type: 'CAMERA' } });
+    if (!camera) throw ApiError.notFound(`Camera ${record.cameraId} không còn tồn tại`);
+
+    const { buffer, mimeType } = await cameraService.getMediaFile(eventId, allowedCodes);
+    const result = await analysisService.processCameraImage({
+        camera,
+        eventId,
+        capturedAt: record.capturedAt || record.receivedAt,
+        image: { buffer, mimeType: record.mimeType || mimeType, originalName: record.filename },
+    });
+    if (!result.duplicate) {
+        await audit.log(req, {
+            action: 'camera.media_analyzed', entityType: 'cameraMedia',
+            detail: { eventId, analysisId: result.analysis?.id },
+        });
+    }
+    res.status(result.duplicate ? 200 : 201).json({
+        status: result.duplicate ? 'duplicate' : 'stored',
+        data: result.analysis,
     });
 };
 

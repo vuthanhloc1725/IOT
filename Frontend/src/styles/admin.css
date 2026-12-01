@@ -1486,6 +1486,9 @@ button:disabled {
 .camera-thumb{display:flex;flex-direction:column;gap:3px;padding:0;border:1px solid #243451;border-radius:6px;background:#0c1220;overflow:hidden;cursor:pointer;color:inherit}
 .camera-thumb img,.camera-thumb video,.camera-thumb .image-placeholder{width:100%;aspect-ratio:1;object-fit:cover;display:grid;place-items:center;color:#4f668a}
 .camera-thumb time{font-size:9px;color:#5f7599;padding:0 4px 4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.camera-thumb-tag{margin:0 4px;font-size:9px;line-height:1.4;padding:1px 4px;border-radius:4px;background:#12324a;color:#8fd3ff;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.camera-analysis-result{margin:10px 0 0;font-size:13px;color:#b8c6de}
+.camera-analysis-result strong{color:#8fd3ff}
 .camera-preview-card{max-width:760px}
 .camera-preview-media{display:block;width:100%;max-height:70vh;object-fit:contain;border-radius:6px;background:#000}
 .camera-token-card{max-width:640px;display:flex;flex-direction:column;gap:12px}

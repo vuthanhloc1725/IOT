@@ -1,3 +1,4 @@
+
 /*
  * app_state.h - Dữ liệu dùng chung giữa các task FreeRTOS
  *  - DeviceConfig : cấu hình lưu trong NVS Flash
@@ -102,6 +103,14 @@ void provSave();                 // lưu gProv (configLoad() đã tự nạp)
 const char* resetReasonName();   // ly do khoi dong lai: power_on, brownout, watchdog, software...
 void pumpLockSave(bool locked);   // luu co khoa bom vao NVS (chi ghi khi doi trang thai)
 uint32_t nextSeq();            // số thứ tự bản tin tăng dần, không lặp lại qua các lần khởi động
+
+// MAC báo cho Backend khi claim: MAC giả (NVS "fmac" hoặc DEF_FAKE_MAC) nếu có, ngược lại MAC WiFi thật.
+bool        macParse(const char* s, uint8_t out[6]);   // "AA:BB:CC:DD:EE:FF" / "AA-BB-..." -> false nếu sai/multicast/toàn 0
+void        reportedMac(char* out, size_t len);        // ghi "AA:BB:CC:DD:EE:FF" (len >= 18). KHÔNG gọi khi đang giữ stateLock()
+bool        fakeMacActive();
+bool        fakeMacSet(const char* s);                 // lưu NVS; false nếu MAC không hợp lệ
+void        fakeMacRandom();                           // sinh MAC unicast "locally administered" (x2:xx:...) và lưu
+void        fakeMacClear();                            // quay về MAC thật (bỏ qua cả DEF_FAKE_MAC)
 
 // ----------------------------- Hàng đợi --------------------------------------
 // Bản tin gửi ra ngoài: các task chỉ đẩy vào qOutbox, CHỈ task mạng mới gọi MQTT

@@ -21,6 +21,8 @@ static SemaphoreHandle_t sMutex = nullptr;
 static SemaphoreHandle_t sCmdMutex = nullptr;   // bảo vệ bộ đệm tĩnh của commandPush()
 static Preferences       sPrefs;
 static uint32_t          sSeq = 0;
+static uint8_t           sFakeMac[6];            // MAC giả báo cho Backend (truy cập trong stateLock())
+static bool              sFakeMacOn = false;
 
 static const uint16_t CFG_VERSION = 4;   // tăng khi đổi cấu trúc DeviceConfig (v1.4: 3 -> 4, có nâng cấp từ 3)
 
@@ -106,6 +108,16 @@ void configLoad() {
   gProv.apiUrl[sizeof(gProv.apiUrl) - 1] = 0;
   gProv.claimToken[sizeof(gProv.claimToken) - 1] = 0;
   if (!gProv.apiUrl[0]) strlcpy(gProv.apiUrl, DEF_API_URL, sizeof(gProv.apiUrl));
+  // MAC giả: NVS "fmac" (6 byte; toàn 0 = đã "mac reset" -> dùng MAC thật), không có thì lấy DEF_FAKE_MAC
+  {
+    uint8_t m[6] = {0};
+    bool saved = sPrefs.getBytesLength("fmac") == sizeof(m) && sPrefs.getBytes("fmac", m, sizeof(m)) == sizeof(m);
+    bool zero = true;
+    for (int i = 0; i < 6; i++) if (m[i]) zero = false;
+    if (saved) sFakeMacOn = !zero && !(m[0] & 1);
+    else       sFakeMacOn = macParse(DEF_FAKE_MAC, m);
+    if (sFakeMacOn) memcpy(sFakeMac, m, sizeof(m));
+  }
   // Số lần khởi động (giúp server ghép dữ liệu offline khi chưa có NTP)
   gBootCount = sPrefs.getUInt("boot", 0) + 1;
   sPrefs.putUInt("boot", gBootCount);
@@ -161,6 +173,71 @@ void provSave() {
 void configFactoryReset() {
   sPrefs.clear();
   Serial.println(F("[NVS] Da xoa toan bo cau hinh"));
+}
+
+// ---------------------------------------------------------------------------
+// MAC giả: chỉ đổi giá trị gửi lên Backend khi claim, không đổi MAC của card WiFi.
+bool macParse(const char* s, uint8_t out[6]) {
+  if (!s || strlen(s) != 17) return false;
+  uint8_t m[6];
+  for (int i = 0; i < 6; i++) {
+    const char* p = s + i * 3;
+    if (i < 5 && p[2] != ':' && p[2] != '-') return false;
+    if (!isxdigit((unsigned char)p[0]) || !isxdigit((unsigned char)p[1])) return false;
+    char h[3] = { p[0], p[1], 0 };
+    m[i] = (uint8_t)strtoul(h, nullptr, 16);
+  }
+  bool zero = true;
+  for (int i = 0; i < 6; i++) if (m[i]) zero = false;
+  if (zero || (m[0] & 1)) return false;   // Backend từ chối MAC toàn 0 và MAC multicast (bit 0 byte đầu = 1)
+  memcpy(out, m, 6);
+  return true;
+}
+
+void reportedMac(char* out, size_t len) {
+  uint8_t m[6];
+  stateLock();
+  bool on = sFakeMacOn;
+  memcpy(m, sFakeMac, sizeof(m));
+  stateUnlock();
+  if (!on) WiFi.macAddress(m);
+  snprintf(out, len, "%02X:%02X:%02X:%02X:%02X:%02X", m[0], m[1], m[2], m[3], m[4], m[5]);
+}
+
+bool fakeMacActive() {
+  stateLock();
+  bool on = sFakeMacOn;
+  stateUnlock();
+  return on;
+}
+
+static void fakeMacStore(const uint8_t m[6], bool on) {
+  stateLock();
+  memcpy(sFakeMac, m, 6);
+  sFakeMacOn = on;
+  stateUnlock();
+  sPrefs.putBytes("fmac", m, 6);
+}
+
+bool fakeMacSet(const char* s) {
+  uint8_t m[6];
+  if (!macParse(s, m)) return false;
+  fakeMacStore(m, true);
+  return true;
+}
+
+void fakeMacRandom() {
+  uint8_t m[6];
+  uint32_t r1 = esp_random(), r2 = esp_random();
+  m[0] = (uint8_t)(((r1 >> 24) & 0xFC) | 0x02);   // unicast + locally administered: không trùng MAC hãng sản xuất
+  m[1] = (uint8_t)(r1 >> 16); m[2] = (uint8_t)(r1 >> 8); m[3] = (uint8_t)r1;
+  m[4] = (uint8_t)(r2 >> 8);  m[5] = (uint8_t)r2;
+  fakeMacStore(m, true);
+}
+
+void fakeMacClear() {
+  const uint8_t zero[6] = {0};
+  fakeMacStore(zero, false);   // lưu 6 byte 0 = cố ý dùng MAC thật (bỏ qua DEF_FAKE_MAC)
 }
 
 uint32_t nextSeq() {

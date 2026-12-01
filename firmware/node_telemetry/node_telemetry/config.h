@@ -184,6 +184,10 @@
 //   nodeCode + MQTT user/pass riêng, lưu NVS rồi tự kết nối broker. Token chỉ dùng 1 lần.
 // ---------------------------------------------------------------------------
 #define DEF_API_URL             ""          // gốc Backend, vd "http://192.168.1.10:3000"; để trống = nhập ở cổng cấu hình
+// MAC giả gửi lên Backend khi claim (để 1 board đăng ký được thành Node mới, vd "02:A1:B2:C3:D4:E5").
+//  ""  = dùng MAC thật. Giá trị đặt bằng lệnh Serial "mac ..." (lưu NVS) được ưu tiên hơn giá trị này.
+//  Chỉ đổi MAC báo cho Backend, KHÔNG đổi MAC WiFi thật (router/DHCP vẫn thấy MAC thật).
+#define DEF_FAKE_MAC            ""
 #define PROV_HTTP_TIMEOUT_MS    10000       // timeout 1 lần gọi claim (WDT 30s vẫn an toàn)
 #define PROV_RETRY_MIN_MS       10000UL     // lỗi tạm (mạng, 5xx, 429): thử lại 10s, 20s, 40s ...
 #define PROV_RETRY_MAX_MS       300000UL    //   ... tối đa 5 phút (Backend giới hạn 10 lần claim / 15 phút / IP)
